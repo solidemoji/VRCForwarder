@@ -73,4 +73,7 @@
     <string name="spec_label">%1$s (%2$s)</string>
     <string name="unusable_reason">시스템이 인터페이스를 노출하지 않았습니다</string>
     <string name="btn_grant">권한 허용</string>
+    <string name="opt_sleep_stop">헤드셋 절전 시 카메라 중지</string>
+    <string name="msg_cam_open_failed">카메라를 열 수 없습니다(-99). 카메라를 다시 연결하거나 USB 권한을 확인하세요.</string>
+    <string name="msg_no_frame_giveup">카메라 영상이 없습니다. 자동 재시도를 중지했습니다. 카메라를 확인하세요.</string>
 </resources>

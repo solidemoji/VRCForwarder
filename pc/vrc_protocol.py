@@ -31,6 +31,9 @@ PAYLOAD_MAX = 1200
 #   b"UC" + JSON {"sid":0,"w":640,"h":480,"fps":30,"fmt":"MJPG"}
 CFG_MAGIC = b"UC"
 
+# 反向命令端口（接收端 → 设备端）：开始/停止该路转发
+CONTROL_PORT = 5021
+
 
 def pack_cfg(d) -> bytes:
     import json

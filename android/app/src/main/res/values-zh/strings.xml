@@ -73,4 +73,7 @@
     <string name="spec_label">%1$s（%2$s）</string>
     <string name="unusable_reason">系统未暴露接口，无法使用</string>
     <string name="btn_grant">授权</string>
+    <string name="opt_sleep_stop">头显休眠时自动关闭相机</string>
+    <string name="msg_cam_open_failed">相机打开失败(-99)，请重插相机或检查 USB 权限</string>
+    <string name="msg_no_frame_giveup">相机无画面，已停止自动重试，请检查相机</string>
 </resources>

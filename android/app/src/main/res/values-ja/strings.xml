@@ -73,4 +73,7 @@
     <string name="spec_label">%1$s（%2$s）</string>
     <string name="unusable_reason">システムがインターフェースを公開していません</string>
     <string name="btn_grant">許可</string>
+    <string name="opt_sleep_stop">ヘッドセット休止時にカメラを停止</string>
+    <string name="msg_cam_open_failed">カメラを開けません(-99)。カメラを再接続するか、USB権限を確認してください。</string>
+    <string name="msg_no_frame_giveup">カメラの映像がありません。自動再試行を停止しました。カメラを確認してください。</string>
 </resources>

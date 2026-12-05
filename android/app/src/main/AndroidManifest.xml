@@ -61,6 +61,7 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:windowSoftInputMode="stateAlwaysHidden|adjustPan"
             android:screenOrientation="unspecified"
             android:resizeableActivity="true"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize|uiMode|density|fontScale|navigation|layoutDirection|locale|touchscreen|keyboard">

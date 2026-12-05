@@ -30,6 +30,8 @@ MAGIC = b"UV"
 CFG_MAGIC = b"UC"          # 接收端 → 发送端 的规格下发包
 RC_LOST = 3                 # 设备掉线/被拔
 RC_RESTART = 5              # 规格变更，需要按新规格重启这一路
+RC_PAUSE = 7                # 暂停：系统休眠 / 接收端要求停止（worker 退出但不报错）
+CTRL_PORT = 5021            # 接收端 → 发送端的控制通道（与安卓端一致）
 HEADER_LEN = 11
 PAYLOAD_MAX = 1200
 BEACON_PORT_CANDIDATES = [5001] + list(range(5011, 5020))
@@ -221,6 +223,25 @@ def pick_camera(explicit: str | None) -> str | None:
 # ---------------------------------------------------------------------------
 #  发送
 # ---------------------------------------------------------------------------
+import threading as _threading
+
+# 接收端控制状态 + 系统休眠状态（供 worker/supervisor 查询）
+CTRL = {"paused": False, "stopped": set(), "senders": {}}
+CTRL_LOCK = _threading.Lock()
+
+
+def _set_stop(flag: bool, ident: str | None = None):
+    """给一路（或全部）发送者置停止标记，worker 会在下一个帧间隙退出。"""
+    with CTRL_LOCK:
+        items = list(CTRL["senders"].items())
+    for key, snd in items:
+        if ident is None or key == ident:
+            try:
+                snd.stop_req = True
+            except Exception:
+                pass
+
+
 class Sender:
     def __init__(self, host: str, port: int, stream_id: int = 0):
         self.addr = (host, port)
@@ -236,6 +257,7 @@ class Sender:
         self.cfg_seq = 0
         self.cfg_dirty = False
         self.restart_req = False
+        self.stop_req = False
         self.seq = 0
         self.frames = 0
         self.bytes = 0
@@ -367,6 +389,167 @@ def selftest(args) -> int:
     return 0
 
 
+def control_listener():
+    """接收端远程控制通道：UDP 5021，包格式 "UC"+JSON。
+
+    {"cmd":"ping"}            → 回 "pong"（接收端据此判断设备是否在线）
+    {"cmd":"stop","key":..}   → 停止该路（key 为空表示全部）
+    {"cmd":"start","key":..}  → 允许该路重新开始（supervisor 会重新拉起）
+    """
+    import socket as _socket
+    import time as _time
+    sock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+    try:
+        sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+        sock.bind(("0.0.0.0", CTRL_PORT))
+    except Exception as e:
+        log(f"控制通道监听失败（{CTRL_PORT}）: {e}")
+        return
+    log(f"控制通道已监听 UDP {CTRL_PORT}")
+    while True:
+        try:
+            data, peer = sock.recvfrom(2048)
+        except Exception:
+            _time.sleep(0.2)
+            continue
+        if not data.startswith(CFG_MAGIC):
+            continue
+        try:
+            d = json.loads(data[len(CFG_MAGIC):].decode("utf-8", "ignore"))
+        except Exception:
+            continue
+        cmd = str(d.get("cmd", "")).lower()
+        key = str(d.get("key", "") or "")
+        if cmd == "ping":
+            reply = "pong"
+        elif cmd == "stop":
+            with CTRL_LOCK:
+                running = list(CTRL["senders"].keys())
+                if key:
+                    CTRL["stopped"].add(key)
+                else:
+                    CTRL["stopped"].update(running)
+            _set_stop(True, key or None)
+            reply = "stopped"
+            log(f"接收端要求停止: {key or '全部'}")
+        elif cmd == "start":
+            with CTRL_LOCK:
+                CTRL["stopped"].discard(key)
+                CTRL["paused"] = False      # 系统唤醒后允许恢复
+            reply = "started"
+            log(f"接收端要求开始: {key or '全部'}")
+        elif cmd in ("suspend", "resume"):
+            # 系统休眠钩子专用：不改“保持关闭”名单，只暂停/恢复
+            if cmd == "suspend":
+                CTRL["paused"] = True
+                _set_stop(True)
+                reply = "suspended"
+                log("系统休眠：已停止取流")
+            else:
+                CTRL["paused"] = False
+                CTRL["resume_at"] = time.time()      # 唤醒后 10 秒内忽略“背光为 0”的过渡
+                # 唤醒不等于要立即开相机：先确认 PC 接收端在线，由 supervisor 决定
+                CTRL["recheck"] = True
+                reply = "resumed"
+                log("系统唤醒：检查接收端后决定是否恢复")
+        else:
+            reply = "unknown cmd"
+        try:
+            sock.sendto(reply.encode("utf-8"), peer)
+        except Exception:
+            pass
+
+
+def _dpms_state() -> str:
+    """读主显示输出（DSI）的 DPMS 状态。Steam Frame 息屏时这里会变成 Off。"""
+    import glob
+    for pat in ("/sys/class/drm/card[0-9]*/card[0-9]*-DSI-*/dpms",
+                "/sys/class/drm/card[0-9]*/card[0-9]*-*/dpms"):
+        for f in sorted(glob.glob(pat)):
+            try:
+                v = open(f).read().strip()
+            except Exception:
+                continue
+            if v:
+                return v
+    return ""
+
+
+def _screen_on():
+    """头显屏幕是否亮着。
+    实测：息屏时 DPMS 始终是 On（不可用），背光 actual_brightness 会归 0，
+    唤醒后恢复（249）。所以以背光为准，没有背光节点才退回 DPMS。"""
+    import glob
+    for f in sorted(glob.glob("/sys/class/backlight/*/actual_brightness")):
+        try:
+            return int(open(f).read().strip()) > 0
+        except Exception:
+            continue
+    st = _dpms_state()
+    if st:
+        return st.lower() == "on"
+    return None
+
+
+def dpms_watcher():
+    """息屏跟随：轮询背光状态（1 秒），息屏即停止取流，亮屏恢复。"""
+    last = _screen_on()
+    pending, streak = last, 0
+    log(f"息屏跟随已启用（当前屏幕{'亮' if last else '灭' if last is False else '未知'}）")
+    while True:
+        time.sleep(1.0)
+        cur = _screen_on()
+        if cur is None or cur == last:
+            pending, streak = cur, 0
+            continue
+        if cur == pending:
+            streak += 1
+        else:
+            pending, streak = cur, 1
+        if streak < 2:          # 连续两次一致才动作，避开亮度过渡抖动
+            continue
+        prev, last = last, cur
+        pending, streak = cur, 0
+        if cur:
+            if CTRL["paused"]:
+                CTRL["paused"] = False
+                log("屏幕点亮：恢复取流")
+        else:
+            if time.time() - CTRL.get("resume_at", 0) < 10:
+                continue            # 刚唤醒，背光还没拉起来，别当成息屏
+            CTRL["paused"] = True
+            _set_stop(True)
+            log("屏幕关闭（背光归零）：已停止取流")
+
+
+def sleep_watcher():
+    """跟随系统休眠：监听 systemd-logind 的 PrepareForSleep 信号。"""
+    import shutil as _shutil
+    import subprocess as _sub
+    if not _shutil.which("dbus-monitor"):
+        log("未找到 dbus-monitor，休眠自动关相机不可用")
+        return
+    try:
+        proc = _sub.Popen(
+            ["dbus-monitor", "--system",
+             "type='signal',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'"],
+            stdout=_sub.PIPE, stderr=_sub.DEVNULL, text=True, bufsize=1)
+    except Exception as e:
+        log(f"休眠监听启动失败: {e}")
+        return
+    log("休眠跟随已启用（PrepareForSleep）")
+    for line in proc.stdout:
+        low = line.strip().lower()
+        if "boolean true" in low:
+            CTRL["paused"] = True
+            _set_stop(True)
+            log("系统进入休眠：已停止取流")
+        elif "boolean false" in low:
+            CTRL["paused"] = False
+            CTRL["recheck"] = True           # 先确认接收端在线再恢复
+            log("系统唤醒：检查接收端后决定是否恢复")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--selftest", action="store_true",
@@ -390,6 +573,12 @@ def main():
     if args.selftest:
         return selftest(args)
 
+    # 接收端远程控制 + 系统休眠跟随（守护线程，任何模式下都启用）
+    import threading as _th
+    _th.Thread(target=control_listener, daemon=True, name="ctl").start()
+    _th.Thread(target=sleep_watcher, daemon=True, name="sleep").start()
+    _th.Thread(target=dpms_watcher, daemon=True, name="dpms").start()
+
     if args.to:
         host, _, port = args.to.partition(":")
         addr = (host, int(port or 5000))
@@ -405,6 +594,8 @@ def main():
         return run_multi(addr, args)
 
     sender = Sender(addr[0], addr[1], int(args.stream))
+    with CTRL_LOCK:
+        CTRL["senders"][f"single:{args.stream}"] = sender
     log(f"发送到 {addr[0]}:{addr[1]}  stream {args.stream}")
 
     while True:
@@ -416,6 +607,9 @@ def main():
         rc = serve_device(sender, args, device)
         if rc == RC_RESTART:
             continue
+        if rc == RC_PAUSE:
+            log("收到暂停指令（休眠/接收端停止），停止取流")
+            return 0
         if rc == RC_LOST:
             log("相机已拔出或更换，重新选择相机…")
             time.sleep(1)
@@ -474,6 +668,82 @@ def _readfile(p: str) -> str:
 def device_serial(path: str) -> str:
     d = _usb_sysdir(path)
     return _readfile(os.path.join(d, "serial")) if d else ""
+
+
+def usb_reset_camera(path: str) -> bool:
+    """停止后给相机做一次 USB 软复位，让它回到默认状态（否则指示灯会一直闪）。
+    实测：仅释放 v4l2 设备灯仍闪，USBDEVFS_RESET 后才熄灭。"""
+    import fcntl
+    d = _usb_sysdir(path)
+    if not d:
+        return False
+    if device_identity(path).startswith("303a:"):
+        return False        # XIAO 走 libusb 批量协议，复位会打断取流，禁止
+    try:
+        busnum = int(_readfile(os.path.join(d, "busnum")) or 0)
+        devnum = int(_readfile(os.path.join(d, "devnum")) or 0)
+        if not busnum or not devnum:
+            return False
+        node = f"/dev/bus/usb/{busnum:03d}/{devnum:03d}"
+        fd = os.open(node, os.O_RDWR)
+        try:
+            fcntl.ioctl(fd, 0x5514, 0)      # USBDEVFS_RESET
+        finally:
+            os.close(fd)
+        log(f"USB 软复位完成：{node}（相机指示灯关闭）")
+        return True
+    except Exception as e:
+        log(f"USB 软复位失败：{e}")
+        return False
+
+
+def _usb_devdir_by_ident(ident: str):
+    """按稳定身份（VID:PID#序列号 / VID:PID@端口）找到 USB 设备目录。"""
+    import glob as _g
+    for d in _g.glob("/sys/bus/usb/devices/*"):
+        if not os.path.exists(os.path.join(d, "idVendor")):
+            continue
+        vid = _readfile(os.path.join(d, "idVendor"))
+        pid = _readfile(os.path.join(d, "idProduct"))
+        ser = _readfile(os.path.join(d, "serial"))
+        key = f"{vid}:{pid}#{ser}" if ser else f"{vid}:{pid}@{os.path.basename(d)}"
+        if key == ident:
+            return d
+    return None
+
+
+def usb_driver_set(ident: str, bind: bool) -> bool:
+    """停止后把 uvcvideo 从相机解绑：驱动放手，内核才能让它进 USB 挂起
+    （灯灭、接近 0 功耗）；开始转发时再绑回去。"""
+    import glob as _g
+    d = _usb_devdir_by_ident(ident)
+    if not d:
+        return False
+    base = os.path.basename(d)
+    ifaces = [os.path.basename(p) for p in _g.glob(os.path.join(d, base + ":*"))]
+    if not ifaces:
+        return False
+    node = "/sys/bus/usb/drivers/uvcvideo/" + ("bind" if bind else "unbind")
+    done = 0
+    for i in ifaces:
+        try:
+            with open(node, "w") as f:
+                f.write(i)
+            done += 1
+        except Exception as e:
+            log(f"{'绑定' if bind else '解绑'} {i} 失败: {e}")
+    if done:
+        log(("重新绑定" if bind else "解绑") + f" uvcvideo: {','.join(ifaces)}")
+        if not bind:
+            # 解绑后立刻放行自动挂起
+            try:
+                with open(os.path.join(d, "power/control"), "w") as f:
+                    f.write("auto")
+                with open(os.path.join(d, "power/autosuspend_delay_ms"), "w") as f:
+                    f.write("500")
+            except Exception:
+                pass
+    return done > 0
 
 
 def device_identity(path: str) -> str:
@@ -582,6 +852,8 @@ def serve_device(sender: Sender, args, device: str) -> int:
     try:
         _w, _, _h = str(a.size).partition("x")
         sender.send_meta({"sid": sender.stream_id,
+                          "name": os.path.basename(device),
+                          "key": device_identity(device),
                           "specs": parse_all_formats(caps),
                           "cur": {"w": int(_w), "h": int(_h), "fps": int(a.fps), "fmt": fmt}})
     except Exception:
@@ -591,6 +863,8 @@ def serve_device(sender: Sender, args, device: str) -> int:
     if backend == "auto":
         log(f"[{device}] 尝试 v4l2 通路…")
         frames = run_v4l2_backend(device, a, input_fmt, sender, probe_seconds=4)
+        if frames == RC_PAUSE:            # 休眠/接收端要求停止：不要被当成“已出帧”
+            return RC_PAUSE
         if getattr(sender, "restart_req", False):
             sender.restart_req = False
             return RC_RESTART
@@ -625,34 +899,71 @@ def serve_device(sender: Sender, args, device: str) -> int:
     return 0 if os.path.exists(device) else RC_LOST
 
 
+_CAPS_CACHE: dict[tuple, bool] = {}
+
+
+def _devnum_of(path: str) -> str:
+    """USB 设备号，用于判断是否重新枚举（缓存失效）。"""
+    try:
+        name = os.path.basename(path)
+        usb = os.path.dirname(os.path.realpath(f"/sys/class/video4linux/{name}/device"))
+        return f"{_readfile(os.path.join(usb, 'busnum'))}:{_readfile(os.path.join(usb, 'devnum'))}"
+    except Exception:
+        return ""
+
+
 def list_cameras() -> list[str]:
     """所有可用于取流的节点（uvcvideo 驱动 + 有 Video Capture 能力）。
 
     XIAO 这类复合设备会同时枚举「取流节点」和「metadata 节点」，
     必须只保留能真正取流的那一个。
+
+    ★ 探测（v4l2-ctl 打开设备）会让相机从 USB 挂起中被唤醒。
+      每秒探测一次会导致设备反复 resume/suspend —— 相机指示灯跟着闪。
+      所以按「节点 + 设备号」缓存结果，每次枚举只探测一次。
     """
     cams = []
+    seen = set()
     for path, info in list_video_devices():
         if not info.endswith("|uvcvideo"):
             continue
-        caps = probe_caps(path)
-        if "Video Capture" not in caps:
-            continue
-        if "Metadata" in caps:
-            continue
-        # ★ 复合相机的 metadata 节点也会报 "Video Capture"，但**没有任何格式**
-        #   （v4l2-ctl 只输出一行 Type: Video Capture）。用它来排除。
-        fmt, size, fps = parse_first_format(caps)
-        if not fmt and not size:
-            continue
-        cams.append(path)
+        key = (path, _devnum_of(path))
+        seen.add(key)
+        ok = _CAPS_CACHE.get(key)
+        if ok is None:
+            caps = probe_caps(path)
+            if "Video Capture" not in caps or "Metadata" in caps:
+                ok = False
+            else:
+                fmt, size, _fps = parse_first_format(caps)
+                ok = bool(fmt or size)
+            _CAPS_CACHE[key] = ok
+        if ok:
+            cams.append(path)
+    for k in list(_CAPS_CACHE):
+        if k not in seen:
+            _CAPS_CACHE.pop(k, None)
     return sorted(cams)
 
 
 def _multi_worker(addr, args, ident: str, sid: int):
     sender = Sender(addr[0], addr[1], sid)
+    with CTRL_LOCK:
+        CTRL["senders"][ident] = sender
     log(f"[stream {sid}] 启动：{ident}")
+    try:
+        return _multi_worker_loop(addr, args, ident, sid, sender)
+    finally:
+        with CTRL_LOCK:
+            if CTRL["senders"].get(ident) is sender:
+                CTRL["senders"].pop(ident, None)
+
+
+def _multi_worker_loop(addr, args, ident: str, sid: int, sender):
     while True:
+        if CTRL["paused"] or ident in CTRL["stopped"]:
+            log(f"[stream {sid}] 暂停（休眠/接收端停止），该路退出")
+            return 0
         path = path_of_identity(ident)      # ★ 重插后 /dev/videoN 会变，按身份重新取
         if not path:
             log(f"[stream {sid}] {ident} 已拔出，该路停止")
@@ -660,6 +971,10 @@ def _multi_worker(addr, args, ident: str, sid: int):
         rc = serve_device(sender, args, path)
         if rc == RC_RESTART:
             continue                    # 按新规格重启这一路
+        if rc == RC_PAUSE:
+            log(f"[stream {sid}] 收到暂停指令，停止该路")
+            # 不再探测设备 → 设备可自行进入 USB 挂起（灯灭）
+            return 0
         if rc == RC_LOST:
             log(f"[stream {sid}] {path} 已拔出，该路停止")
             return 0
@@ -667,6 +982,14 @@ def _multi_worker(addr, args, ident: str, sid: int):
             log(f"[stream {sid}] 结束（rc={rc}）")
             return rc
         time.sleep(1)
+
+
+def _receiver_online(timeout: float = 2.0) -> bool:
+    """确认 PC 接收端是否在线（广播发现）。找不到就不该拉起相机。"""
+    try:
+        return discover(timeout=timeout) is not None
+    except Exception:
+        return False
 
 
 def run_multi(addr, args) -> int:
@@ -678,6 +1001,9 @@ def run_multi(addr, args) -> int:
     threads: dict[str, "threading.Thread"] = {}
     last_key = None
     while True:
+        if CTRL["paused"]:
+            time.sleep(1)
+            continue
         try:
             seen = {}
             for p in list_cameras():
@@ -702,8 +1028,34 @@ def run_multi(addr, args) -> int:
             save_sid_map(sid_map)
             log("已保存相机→流号映射（重插后保持）")
 
-        # 起线程
+        # 唤醒/重新插拔后：先确认 PC 接收端在线，再决定是否恢复相机
+        if CTRL.pop("recheck", False):
+            if _receiver_online():
+                with CTRL_LOCK:
+                    n = len(CTRL["stopped"])
+                    CTRL["stopped"].clear()
+                log("接收端在线：恢复取流" + (f"（清除 {n} 路停止状态）" if n else ""))
+            else:
+                log("未找到 PC 接收端：暂不启动相机（15 秒后重试）")
+                CTRL["recheck_at"] = time.time() + 15
+        elif CTRL.get("recheck_at") and time.time() >= CTRL["recheck_at"]:
+            CTRL["recheck_at"] = 0
+            CTRL["recheck"] = True
+
+        # 设备重新插入：仅当接收端在线时才取消该设备的停止状态
+        fresh = [i for i in (CTRL["stopped"] & set(seen)) if i not in CTRL.get("present", set())]
+        if fresh and _receiver_online():
+            with CTRL_LOCK:
+                for ident in fresh:
+                    CTRL["stopped"].discard(ident)
+                    log(f"{ident} 重新插入且接收端在线，恢复取流")
+        with CTRL_LOCK:
+            CTRL["present"] = set(seen)
+
+        # 起线程（被接收端停止的那几路不拉起）
         for ident in seen:
+            if ident in CTRL["stopped"]:
+                continue
             t = threads.get(ident)
             if t is not None and t.is_alive():
                 continue
@@ -819,6 +1171,9 @@ def run_v4l2_backend(device: str, args, input_fmt: str, sender: Sender,
                     sender.dropped = getattr(sender, "dropped", 0) + len(got) - 1
                 for frame in frames_to_send:
                     sender.send_frame(frame)
+                    if getattr(sender, "stop_req", False):
+                        sender.stop_req = False
+                        return RC_PAUSE           # 休眠 / 接收端要求停止
                     if getattr(sender, "cfg_dirty", False):
                         sender.cfg_dirty = False
                         sender.restart_req = True

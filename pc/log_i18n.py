@@ -12,6 +12,8 @@ import re
 
 # (正则, 英文模板)
 RULES = [
+    # 接收端自身日志：休眠/离线相关（新增功能）
+    (r"^设备已离线（休眠退出），移除该路 \(s(\d+)\)$", "Device offline after sleep, removed s{0}"),
     (r"^检查系统$", "Checking system"),
     (r"^内核: (.+)$", "Kernel: {0}"),
     (r"^架构: (.+)$", "Architecture: {0}"),

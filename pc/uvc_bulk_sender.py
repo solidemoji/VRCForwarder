@@ -425,6 +425,9 @@ def pump_frames(usb: USB, handle, ep: int, sender: Sender,
                 except Exception as e:
                     log(f"  存帧失败: {e}")
             sender.send_frame(frame)
+            if getattr(sender, "stop_req", False):
+                sender.stop_req = False
+                return 7            # 暂停（与 frame_sender.RC_PAUSE 一致）
             if getattr(sender, "cfg_dirty", False):
                 sender.cfg_dirty = False
                 sender.restart_req = True

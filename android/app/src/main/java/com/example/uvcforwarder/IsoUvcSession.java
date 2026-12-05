@@ -26,6 +26,13 @@ public class IsoUvcSession {
 
     private static final String TAG = "UVC_ISO";
 
+    /** 最近一次收到帧的时间：只用于“休眠关相机”时判断会话是否还活着 */
+    private volatile long lastFrameAt = 0L;
+
+    public long getLastFrameAt() {
+        return lastFrameAt;
+    }
+
     public interface Listener {
         /** 完整 MJPEG 帧（native 回调线程触发，须快速处理） */
         void onFrame(byte[] jpeg);
@@ -93,6 +100,17 @@ public class IsoUvcSession {
     /** 虚拟显示目标：saki native 预览需绑定 Surface 才启动等时传输，无头模式用它占位 */
     private android.graphics.SurfaceTexture dummyTexture;
     private volatile boolean opened = false;
+    /**
+     * UVCCamera 的 native 句柄是否真的建立成功。
+     * ★ open() 抛异常时对象仍存在但 mFd 无效（实测为 0），此时调用 close()/destroy()
+     *   会去 close(fd 0)，触发 fdsan abort（SIGABRT）——必须靠这个标记跳过。
+     */
+    private volatile boolean cameraOpened = false;
+
+    /** 是否真正打开成功（打开失败时不能当“0 帧”处理，否则会陷入重启死循环） */
+    public boolean isOpened() {
+        return opened;
+    }
     private volatile boolean running = false;
     /** 是否已记录帧形态（只记一次，避免刷屏） */
     private volatile boolean frameFormLogged = false;
@@ -194,6 +212,7 @@ public class IsoUvcSession {
             }
             camera = new UVCCamera();
             camera.open(cb);
+            cameraOpened = true;
             // saki 的能力枚举（诊断用；★ 注意它**不含帧率**，只有尺寸）
             dumpCapabilities(device);
 
@@ -305,6 +324,7 @@ public class IsoUvcSession {
                     byte[] data = new byte[n];
                     frame.get(data);
                     firstFrameAt = System.currentTimeMillis();   // ★ 出帧信号：试错循环的判据
+                    lastFrameAt = firstFrameAt;
                     byte[] out = null;
                     if (data.length >= 2 && (data[0] & 0xFF) == 0xFF && (data[1] & 0xFF) == 0xD8) {
                         if (!frameFormLogged) {
@@ -504,9 +524,12 @@ public class IsoUvcSession {
      * @return 重新打开成功返回 true
      */
     private boolean reopenCamera(UsbDevice device) {
-        try { if (camera != null) { try { camera.stopPreview(); } catch (Throwable ignored) {} } } catch (Throwable ignored) {}
-        try { if (camera != null) { camera.close(); } } catch (Throwable ignored) {}
+        if (camera != null && cameraOpened) {
+            try { camera.stopPreview(); } catch (Throwable ignored) {}
+            try { camera.close(); } catch (Throwable ignored) {}
+        }
         camera = null;
+        cameraOpened = false;
         try { if (ctrlBlock != null) { ctrlBlock.close(); } } catch (Throwable ignored) {}
         ctrlBlock = null;
         try {
@@ -514,6 +537,7 @@ public class IsoUvcSession {
             if (ctrlBlock == null) return false;
             camera = new UVCCamera();
             camera.open(ctrlBlock);
+            cameraOpened = true;
             return true;
         } catch (Throwable t) {
             Log.w(TAG, "重开设备失败: " + t);
@@ -664,15 +688,25 @@ public class IsoUvcSession {
 
     private void closeAll(boolean deviceGone) {
         try {
-            if (camera != null) {
+            if (camera != null && cameraOpened) {
                 if (!deviceGone) {
                     // 设备仍在时优雅停流；设备已拔出则跳过 stopPreview，
                     // 避免 native 触碰已断开的设备（libuvc 可能崩溃）
-                    try { camera.stopPreview(); } catch (Exception ignored) {}
+                    try {
+                        camera.stopPreview();
+                        Log.i(TAG, "stopPreview 完成");
+                    } catch (Throwable e) {
+                        Log.w(TAG, "stopPreview 失败: " + e);
+                    }
                 }
-                try { camera.destroy(); } catch (Exception ignored) {}
-                camera = null;
+                try {
+                    camera.destroy();
+                } catch (Throwable e) {
+                    Log.w(TAG, "camera.destroy 失败: " + e);
+                }
             }
+            camera = null;
+            cameraOpened = false;
         } catch (Exception ignored) {}
         try {
             if (dummyTexture != null) {

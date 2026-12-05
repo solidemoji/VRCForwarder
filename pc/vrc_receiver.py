@@ -58,7 +58,7 @@ MAX_STREAMS = receiver.MAX_STREAMS
 
 # ★★ 版本号单一口径：界面上会显示（标题栏 / 状态栏常驻 / 中央提示），
 #    打包脚本 read_version 会从这里读出来生成安装包版本 —— 不要在多处手改。
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.3.7"
 
 
 def force_dark(app):
@@ -269,6 +269,15 @@ class StreamWorker(QThread):
 
     def run(self):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        # ★ 关键：高帧率 MJPEG 一帧约 80KB（≈68 个分片），系统默认 64KB 接收缓冲
+        #   装不下一帧，必然丢片 → 永远拼不出完整画面。这里主动放大。
+        try:
+            want_buf = 8 << 20
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, want_buf)
+            got_buf = sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+            self.log_line.emit(f"UDP 接收缓冲: {got_buf//1024} KB")
+        except Exception as e:
+            self.log_line.emit(f"设置接收缓冲失败: {e}")
         # 注意: 不用 SO_REUSEADDR —— Windows 上它允许同端口双 bind，
         # 新实例 bind "成功"但旧实例劫持全部包(极难排查)；端口被占应明确报错
         # ★★ 但**不能就此放弃**：很多机器上 5000 被系统/其它软件占用（用户实测报
@@ -315,7 +324,12 @@ class StreamWorker(QThread):
                 # 属可忽略噪声，绝不能 break（否则接收线程静默死亡）
                 continue
             except OSError:
-                break
+                # 休眠/发送端停流时 Windows 可能回 ICMP 不可达，绝不能 break：
+                # 接收线程一旦退出就再也接不到流（休眠唤醒后无画面的根因）
+                if getattr(self, "_closing", False):
+                    break
+                time.sleep(0.05)
+                continue
             if len(data) < receiver.HEADER_LEN or data[:2] != receiver.MAGIC:
                 continue
             sid = data[2]
@@ -327,6 +341,11 @@ class StreamWorker(QThread):
                     m = json.loads(payload.decode("utf-8", "replace"))
                     msid = int(m.get("sid", -1))
                     if msid >= 0:
+                        # 元数据包只在新会话开始时发 → 重置该路重组状态，
+                        # 否则发送端重启后序号从 0 开始会被当成旧包全丢
+                        self._reasm.pop(msid, None)
+                        self._seq[msid] = -1
+                        self._st[msid] = {"frames": 0, "dup": 0, "bad": 0, "bytes": 0}
                         if msid not in self._announced:
                             self._announced.add(msid)
                             self.new_stream.emit(msid)
@@ -359,12 +378,18 @@ class StreamWorker(QThread):
             st = self._st[sid]
             last = self._seq[sid]
             if last >= 0:
-                if seq < last and (last - seq) < 1000:
+                if last - seq > 1000:      # 序号大幅回退 = 发送端重启（休眠唤醒等）
+                    self._reasm[sid].reset()
+                    st["frames"] = st["dup"] = st["bad"] = 0
+                    last = -1
+                if last >= 0 and seq < last and (last - seq) < 1000:
                     st["dup"] += 1
                     continue
-                if seq > last + 1000:      # 发送端重启
+                if last >= 0 and seq > last + 1000:      # 发送端重启
                     self._reasm[sid].reset()
             jpeg = self._reasm[sid].push(seq, fidx, fcnt, payload)
+            if os.environ.get("VRC_DEBUG_UDP"):
+                print(f"[udp] sid={sid} seq={seq} fidx={fidx}/{fcnt} len={len(payload)} -> {0 if jpeg is None else len(jpeg)}", flush=True)
             if jpeg is None:
                 continue
             self._seq[sid] = seq
@@ -437,6 +462,7 @@ class CameraView(QWidget):
 # =====================================================================
 class CameraPanel(QFrame):
     spec_changed = Signal(int, dict)      # sid, {w,h,fps,fmt}
+    remote_cmd = Signal(int, str)         # sid, start|stop
 
     def __init__(self, sid, display_fps=60, url=None, parent=None):
         super().__init__(parent)
@@ -483,6 +509,14 @@ class CameraPanel(QFrame):
         self.cmbSpec.setEnabled(False)
         self.cmbSpec.blockSignals(False)
         spec_row.addWidget(self.cmbSpec)
+        self.btnStart = QPushButton(t("btn_remote_start"))
+        self.btnStop = QPushButton(t("btn_remote_stop"))
+        for b in (self.btnStart, self.btnStop):
+            b.setFixedWidth(62)
+            spec_row.addWidget(b)
+        self.btnStart.clicked.connect(lambda: self.remote_cmd.emit(self.sid, "start"))
+        self.btnStop.clicked.connect(lambda: self.remote_cmd.emit(self.sid, "stop"))
+        self.set_running(False)
         spec_row.addStretch(1)
         lay.addLayout(spec_row)
         self.cmbSpec.currentIndexChanged.connect(self._emit_spec)
@@ -547,8 +581,9 @@ class CameraPanel(QFrame):
             self.title.setText(f"{name} · s{self.sid}")
 
     def set_url_key(self, key):
-        """把拉流地址从 /cam/<sid> 换成 /cam/<稳定key>(插拔/换序后不变)"""
-        if not (self.urlEdit and key):
+        self._key = key
+        url_edit = getattr(self, "urlEdit", None)
+        if not (url_edit and key):
             return
         try:
             import urllib.parse
@@ -593,6 +628,14 @@ class CameraPanel(QFrame):
                 self._spec_off = 1
                 self.cmbSpec.setCurrentIndex(0)
         self.cmbSpec.blockSignals(False)
+
+    def set_running(self, running: bool):
+        """按这一路是否真的在出流，切换 开始/停止 按钮可用状态。"""
+        try:
+            self.btnStart.setEnabled(not running)
+            self.btnStop.setEnabled(running)
+        except Exception:
+            pass
 
     def _emit_spec(self, idx=0):
         i = idx - getattr(self, "_spec_off", 0)
@@ -981,6 +1024,7 @@ class MjpegBridge:
 # 主窗口
 # =====================================================================
 class MainWindow(QMainWindow):
+    panel_offline = Signal(int)   # 探活线程 → 界面线程：移除某路面板
     # 防火墙自检结果（跨线程回主线程；reason: ok/missing/block）
     fw_state = Signal(bool, str, str)
     fw_log = Signal(str)
@@ -1110,6 +1154,11 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(1200, self._fw_check_start)
 
         # 启动接收线程
+        self.frame_ts = {}
+        self.meta_ts = {}       # 最近一次收到 meta 的时间（判断设备是否还在线）
+        self._prune_pending = set()   # 正在探活的 sid（防止重复探活/重复删除）
+        self.key_sid = {}      # 稳定 key -> 第一个使用的 sid
+        self.dup_sids = set()  # 同 key 的重复流（不再建面板、丢掉帧）
         self.worker = StreamWorker(port)
         self.worker.frame_ready.connect(self.on_frame)
         self.worker.new_stream.connect(self.on_new_stream)
@@ -1119,6 +1168,11 @@ class MainWindow(QMainWindow):
         self.worker.log_line.connect(lambda s: self.statusBar().showMessage(s, 6000))
         # ★ 同一条日志也写进窗口底部的常驻日志窗（带时间戳）
         self.worker.log_line.connect(self._append_log)
+        self._btn_timer = QTimer(self)
+        self.panel_offline.connect(
+            lambda sid: self._drop_panel(sid, "设备已离线（休眠退出），移除该路"))
+        self._btn_timer.timeout.connect(self._refresh_stream_buttons)
+        self._btn_timer.start(1000)
         self._append_log(f"VRCReceiver v{APP_VERSION} 启动 · UDP 视频口 {port} · "
                          f"MJPEG {mjpeg_port if mjpeg_port else '关闭'}")
         # ★ 端口被占会自动顺延（StreamWorker.port 在绑定成功后才更新）——
@@ -1346,12 +1400,114 @@ class MainWindow(QMainWindow):
         panel = CameraPanel(sid, self.display_fps, url)
         self.panels[sid] = panel
         panel.spec_changed.connect(self.on_spec_changed)
+        panel.remote_cmd.connect(self.on_remote_cmd)
         col = sid % 2
         row = sid // 2
         self.grid.addWidget(panel, row, col)
         # 已经收到画面 -> 撤掉中央提示
         self.hint.hide()
         return panel
+
+    def _refresh_stream_buttons(self):
+        """3 秒内没有新帧 = 该路已停止，此时才允许点“开始”。"""
+        now = time.time()
+        for sid, p in self.panels.items():
+            p.set_running((now - self.frame_ts.get(sid, 0)) < 3.0)
+        self._prune_offline_panels(now)
+
+    def _prune_offline_panels(self, now):
+        """设备侧休眠会直接退出（不再发帧也不发 meta）：
+        12 秒既无帧也无 meta 时，向控制端口探活；没有回应说明设备侧已经不在，删掉这一路。
+        （手动停止时设备仍在，探活会回 pong，面板保留。）"""
+        for sid in list(self.panels.keys()):
+            last = max(self.frame_ts.get(sid, 0), self.meta_ts.get(sid, 0))
+            if last <= 0 or (now - last) < 12.0:
+                continue
+            addr = getattr(self.worker, "last_addr", {}).get(sid)
+            if not addr:
+                continue
+            if sid in self._prune_pending:
+                continue
+            self._prune_pending.add(sid)
+
+            def probe(sid=sid, ip=addr[0]):
+                alive = self._probe_device(ip)
+                if not alive:
+                    self.panel_offline.emit(sid)
+                else:
+                    self._prune_pending.discard(sid)
+
+            threading.Thread(target=probe, daemon=True).start()
+
+    def _probe_device(self, ip):
+        payload = {"cmd": "ping"}
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.settimeout(1.2)
+                s.sendto(receiver.pack_cfg(payload), (ip, receiver.CONTROL_PORT))
+                data, _ = s.recvfrom(256)
+                return bool(data)
+        except Exception:
+            return False
+
+    def _drop_panel(self, sid, why=""):
+        self._prune_pending.discard(sid)
+        p = self.panels.pop(sid, None)
+        if p is not None:
+            p.setParent(None)
+            p.deleteLater()
+        self.frame_ts.pop(sid, None)
+        self.meta_ts.pop(sid, None)
+        for k, v in list(self.key_sid.items()):
+            if v == sid:
+                self.key_sid.pop(k, None)
+        self.dup_sids.discard(sid)
+        # ★ 关键：还要清掉接收端"已宣告"状态，否则设备恢复推流后不会再
+        #   通知新建卡片 —— 表现就是"数据在收、界面空白"（休眠唤醒后无画面）
+        try:
+            self.worker._announced.discard(sid)
+            self.worker.meta_name.pop(sid, None)
+            self.worker.meta_key.pop(sid, None)
+            self.worker.sid_by_key = {k: v for k, v in self.worker.sid_by_key.items()
+                                      if v != sid}
+            self.worker._seq.pop(sid, None)
+            self.worker._reasm.pop(sid, None)
+            self.worker._st.pop(sid, None)
+        except Exception:
+            pass
+        if not self.panels:
+            self.hint.show()
+        if why:
+            self._append_log(why + f" (s{sid})")
+        # 诊断落盘（便于无人值守复现时取证）
+        try:
+            import tempfile
+            with open(os.path.join(tempfile.gettempdir(), "vrc_prune.log"), "a",
+                      encoding="utf-8") as f:
+                f.write("%s dropped s%s %s\n" % (time.strftime("%H:%M:%S"), sid, why))
+        except Exception:
+            pass
+
+    def on_remote_cmd(self, sid, cmd):
+        """向设备端下发开始/停止转发命令（固定控制端口）。"""
+        addr = getattr(self.worker, "last_addr", {}).get(sid)
+        if not addr:
+            self.statusBar().showMessage(t("cmd_no_addr"), 5000)
+            return
+        panel = self.panels.get(sid)
+        key = getattr(panel, "_key", "") if panel else ""
+        payload = {"cmd": cmd, "key": key}
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.settimeout(1.5)
+                s.sendto(receiver.pack_cfg(payload), (addr[0], receiver.CONTROL_PORT))
+                try:
+                    data, _ = s.recvfrom(1024)
+                    self.statusBar().showMessage(t("cmd_reply", text=data.decode("utf-8", "ignore")), 5000)
+                except socket.timeout:
+                    self.statusBar().showMessage(t("cmd_no_reply"), 6000)
+        except Exception as e:
+            self.statusBar().showMessage(f"{type(e).__name__}: {e}", 6000)
 
     def on_specs(self, sid, specs, cur):
         panel = self.panels.get(sid)
@@ -1377,7 +1533,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"{type(e).__name__}: {e}", 6000)
 
     def on_new_stream(self, sid):
-        if sid in self.panels:
+        if sid in self.panels or sid in self.dup_sids:
             return
         panel = self._create_panel(sid)
         # 系统通知提示
@@ -1389,6 +1545,20 @@ class MainWindow(QMainWindow):
         panel.mark_active()
 
     def on_meta(self, sid, name, kind, key):
+        self.meta_ts[sid] = time.time()
+        # 同一台设备被开了两路（休眠重枚举等）时，只保留第一路，避免多出一个空面板
+        if key:
+            owner = self.key_sid.get(key)
+            if owner is not None and owner != sid:
+                if sid not in self.dup_sids:
+                    self.dup_sids.add(sid)
+                    p = self.panels.pop(sid, None)
+                    if p is not None:
+                        p.setParent(None)
+                        p.deleteLater()
+                    self._append_log(f"忽略重复流 s{sid}（与 s{owner} 同一台设备）")
+                return
+            self.key_sid[key] = sid
         panel = self.panels.get(sid)
         if panel is None:
             panel = self._create_panel(sid)
@@ -1399,6 +1569,9 @@ class MainWindow(QMainWindow):
             panel.set_url_key(key)
 
     def on_frame(self, sid, jpeg):
+        if sid in self.dup_sids:
+            return
+        self.frame_ts[sid] = time.time()
         p = self.panels.get(sid)
         if p is not None:
             p.show_jpeg(jpeg)

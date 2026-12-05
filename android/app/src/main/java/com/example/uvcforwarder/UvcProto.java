@@ -57,6 +57,9 @@ public final class UvcProto {
     /** 支持的最大并发路数 */
     public static final int MAX_STREAMS = 6;
     public static final int NET_PORT_DEFAULT = 5000;
+
+    /** PC 接收端 → 设备侧的控制通道端口（开始/停止/探活） */
+    public static final int CONTROL_PORT = 5021;
     public static final int NET_BEACON_PORT = 5001;
     /**
      * ★★ 应答口的候选组（与 PC 端 vrc_protocol.BEACON_PORT_CANDIDATES 保持一致）。

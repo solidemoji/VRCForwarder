@@ -139,8 +139,8 @@ android {
         //          · App：对同一组端口 × 两种广播地址逐一发 DISCOVER，谁应答就用谁。
         //        本机实测：占住 5001 后接收端绑 5011，扫描式 DISCOVER 照样收到应答。
         //   并发构建会互相覆盖产物（踩过）⇒ 必须串行；且发布前跑一次打包产物实测。
-        versionCode 19
-        versionName "0.0.17"
+        versionCode 41
+        versionName "0.1.0"
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
 

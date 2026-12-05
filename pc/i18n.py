@@ -117,6 +117,26 @@ STRINGS = {
         "ja": "自動（実際の仕様は未報告）", "ko": "자동 (사양 미보고)",
         "ru": "Авто (не сообщено)",
     },
+    "btn_remote_start": {
+        "zh": "开始", "en": "Start", "ja": "開始", "ko": "시작", "ru": "Старт",
+    },
+    "btn_remote_stop": {
+        "zh": "停止", "en": "Stop", "ja": "停止", "ko": "중지", "ru": "Стоп",
+    },
+    "cmd_no_addr": {
+        "zh": "还没收到过这一路，无法下发命令", "en": "No address yet for this stream",
+        "ja": "この映像のアドレスが未取得", "ko": "이 스트림 주소 없음",
+        "ru": "Адрес потока неизвестен",
+    },
+    "cmd_reply": {
+        "zh": "设备回执：{text}", "en": "Device replied: {text}",
+        "ja": "端末応答：{text}", "ko": "장치 응답: {text}", "ru": "Ответ: {text}",
+    },
+    "cmd_no_reply": {
+        "zh": "已发送，但设备没有回执", "en": "Sent, but no reply from device",
+        "ja": "送信しましたが応答なし", "ko": "전송했지만 응답 없음",
+        "ru": "Отправлено, ответа нет",
+    },
     "spec_no_addr": {
         "zh": "该路还没收到画面，无法下发规格", "en": "No stream from this camera yet",
         "ja": "まだ映像を受信していません", "ko": "아직 영상이 없습니다",

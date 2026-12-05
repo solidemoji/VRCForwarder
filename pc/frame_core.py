@@ -132,7 +132,14 @@ trap 'steamos-readonly enable >/dev/null 2>&1 || true' EXIT
 ### 1. 检查系统
 say "检查系统"
 KVER=$(uname -r)
+# 内核版本按实际情况推导（系统更新会换内核，不能写死 6.18）
+KMM=$(echo "$KVER" | cut -d. -f1,2)              # 7.2
+KMMN=$(echo "$KMM" | tr -d '.')                  # 72
+SRCVER="linux-$KMM"                              # linux-7.2
+SRCTAR="$SRCVER.tar.xz"
+HDRPKG="linux-${KMMN}-deckard-headers"
 echo "  内核: $KVER"
+echo "  头包: $HDRPKG   源码: $SRCTAR"
 echo "  架构: $(uname -m)"
 echo "  账号: $(id -un) ($(id -u))"
 if [ "$(id -u)" != "0" ]; then fail "没有 root 权限"; exit 10; fi
@@ -222,21 +229,21 @@ if [ "$HAVE_MOD" = "0" ]; then
 
   PC_DEPS=/home/steamos/frame_deps
   if [ -s "$PC_DEPS/headers.pkg.tar.zst" ]; then cp -f "$PC_DEPS/headers.pkg.tar.zst" .; fi
-  if [ -s "$PC_DEPS/v6.18.tar.xz" ]; then cp -f "$PC_DEPS/v6.18.tar.xz" .; fi
+  if [ -s "$PC_DEPS/$SRCTAR" ]; then cp -f "$PC_DEPS/$SRCTAR" .; fi
 
   if [ -s headers.pkg.tar.zst ]; then
     ok "内核头包就位"
   else
-    URL=$(pacman -Spdd linux-618-deckard-headers 2>/dev/null | head -1)
-    [ -n "$URL" ] || { fail "找不到内核头包"; exit 20; }
+    URL=$(pacman -Spdd "$HDRPKG" 2>/dev/null | head -1)
+    [ -n "$URL" ] || { fail "找不到内核头包（$HDRPKG）"; exit 20; }
     echo "  下载头包…"
     curl -L --retry 3 --max-time 900 -o headers.pkg.tar.zst "$URL" || { fail "头包下载失败"; exit 21; }
   fi
 
-  if [ ! -s v6.18.tar.xz ]; then
+  if [ ! -s "$SRCTAR" ]; then
     echo "  下载内核源码…"
-    curl -L --retry 5 --retry-delay 3 --max-time 3600 -o v6.18.tar.xz \
-      https://mirrors.tuna.tsinghua.edu.cn/kernel/v6.x/linux-6.18.tar.xz || { fail "源码下载失败"; exit 22; }
+    curl -L --retry 5 --retry-delay 3 --max-time 3600 -o "$SRCTAR" \
+      "https://mirrors.tuna.tsinghua.edu.cn/kernel/v${KMM%%.*}.x/$SRCTAR" || { fail "源码下载失败"; exit 22; }
   fi
 
   echo "  展开头包（含 Valve 内核构建树）…"
@@ -247,15 +254,15 @@ if [ "$HAVE_MOD" = "0" ]; then
 
   echo "  提取 uvc 驱动源码…"
   mkdir -p src
-  tar xf v6.18.tar.xz -C src linux-6.18/drivers/media/usb/uvc linux-6.18/drivers/media/common \
+  tar xf "$SRCTAR" -C src "$SRCVER/drivers/media/usb/uvc" "$SRCVER/drivers/media/common" \
     || { fail "源码解压失败"; exit 25; }
-  SRC_COMMON="$WORK/src/linux-6.18/drivers/media/common"
-  SRC_UVC="$WORK/src/linux-6.18/drivers/media/usb/uvc"
+  SRC_COMMON="$WORK/src/$SRCVER/drivers/media/common"
+  SRC_UVC="$WORK/src/$SRCVER/drivers/media/usb/uvc"
   [ -d "$SRC_UVC" ] || { fail "找不到 uvc 源码"; exit 26; }
 
   ### 4. 编译（外挂模块：用 Valve 的构建树，避免 struct module 尺寸不符）
   say "编译驱动"
-  LOCAL=$(echo "$KVER" | sed 's/^6\.18\.0//')
+  case "$KVER" in *-*) LOCAL="-${KVER#*-}" ;; *) LOCAL="" ;; esac
   ARGS="LOCALVERSION=$LOCAL HOSTCFLAGS=-Wno-error=discarded-qualifiers CONFIG_DEBUG_INFO_BTF_MODULES="
   echo "  编译 videobuf2-vmalloc + uvc 核心…"
   make -C "$KB" M="$SRC_COMMON" CONFIG_UVC_COMMON=m CONFIG_VIDEOBUF2_VMALLOC=m $ARGS modules \
@@ -325,6 +332,124 @@ StandardError=journal
 [Install]
 WantedBy=multi-user.target
 UNIT
+
+  ### 休眠钩子：系统挂起前停相机、唤醒后恢复（插着电源休眠也生效）
+  cat > /usr/local/bin/vrcframe_ctl.py <<'PYEOF'
+#!/usr/bin/python3
+"""systemd 休眠钩子：挂起前停流、复位并把相机从 USB 总线摘下来，唤醒后挂回。
+休眠时进程会被冻结，所以这些必须在冻结前（root 权限）做完。"""
+import glob, json, os, socket, sys, time
+
+CTRL_PORT = 5021
+
+
+def ctl(cmd):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(3)
+    try:
+        for _ in range(3):
+            s.sendto(b"UC" + json.dumps({"cmd": cmd, "key": ""}).encode(),
+                     ("127.0.0.1", CTRL_PORT))
+            try:
+                return s.recvfrom(128)[0].decode(errors="replace")
+            except socket.timeout:
+                continue
+        return "timeout"
+    finally:
+        s.close()
+
+
+def video_busy():
+    for fd in glob.glob("/proc/[0-9]*/fd/*"):
+        try:
+            if "/dev/video" in os.readlink(fd):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def usb_dirs():
+    """找出所有 UVC 相机对应的 USB 设备目录。"""
+    out, seen = [], set()
+    for node in glob.glob("/sys/class/video4linux/video*"):
+        usb = os.path.dirname(os.path.realpath(os.path.join(node, "device")))
+        if usb in seen or not os.path.exists(os.path.join(usb, "busnum")):
+            continue
+        seen.add(usb)
+        try:
+            if open(os.path.join(usb, "idVendor")).read().strip() == "303a":
+                continue                      # XIAO 批量通路，禁止复位
+        except OSError:
+            continue
+        out.append(usb)
+    return out
+
+
+def usb_reset(usb):
+    import fcntl
+    try:
+        b = int(open(os.path.join(usb, "busnum")).read())
+        d = int(open(os.path.join(usb, "devnum")).read())
+        path = "/dev/bus/usb/%03d/%03d" % (b, d)
+        fd = os.open(path, os.O_RDWR)
+        try:
+            fcntl.ioctl(fd, 0x5514, 0)        # USBDEVFS_RESET
+        finally:
+            os.close(fd)
+        print("reset", path)
+    except Exception as e:
+        print("reset failed", usb, e)
+
+
+def set_auth(usb, val):
+    try:
+        with open(os.path.join(usb, "authorized"), "w") as f:
+            f.write("1" if val else "0")
+        print("authorized", int(val), usb)
+    except Exception as e:
+        print("authorized failed", usb, e)
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "suspend"
+    if cmd == "suspend":
+        print("ctl:", ctl("suspend"))
+        for _ in range(40):                   # 最多等 4 秒让 ffmpeg 释放设备
+            if not video_busy():
+                break
+            time.sleep(0.1)
+        # 不做 USB 复位 / 摘除总线：实测会把相机打进枚举失败（error -71），
+        # 之后停止/开始都无法恢复，只能在物理上彻底断电才能救回来。
+    else:
+        print("ctl:", ctl("resume"))
+
+
+if __name__ == "__main__":
+    main()
+
+PYEOF
+  chmod 755 /usr/local/bin/vrcframe_ctl.py
+
+  cat > /etc/systemd/system/vrcframe-sleep.service <<'UNIT2'
+[Unit]
+Description=VRCForwarder: stop cameras before sleep, resume after
+Before=sleep.target
+StopWhenUnneeded=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 /usr/local/bin/vrcframe_ctl.py suspend
+ExecStop=/usr/bin/python3 /usr/local/bin/vrcframe_ctl.py resume
+TimeoutStartSec=12
+TimeoutStopSec=12
+
+[Install]
+WantedBy=sleep.target
+UNIT2
+  systemctl enable vrcframe-sleep.service >/dev/null 2>&1 || true
+  ok "休眠钩子已安装"
   systemctl daemon-reload
   systemctl enable frame-sender.service >/dev/null 2>&1
   systemctl restart frame-sender.service >/dev/null 2>&1 || true
@@ -398,7 +523,10 @@ fi
 say "停止转发服务"
 systemctl stop frame-sender.service 2>/dev/null
 systemctl disable frame-sender.service 2>/dev/null
+systemctl disable vrcframe-sleep.service 2>/dev/null
 rm -f /etc/systemd/system/frame-sender.service
+rm -f /etc/systemd/system/vrcframe-sleep.service
+rm -f /usr/local/bin/vrcframe_ctl.py
 systemctl daemon-reload 2>/dev/null
 ok "服务已移除"
 
@@ -559,7 +687,13 @@ class FrameSession:
         ch.get_pty()
         ch.settimeout(0.5)
         ch.exec_command(f"sudo -S -p '' bash -lc {shlex.quote(cmd)}")
-        ch.sendall((self._password + "\n").encode())
+        time.sleep(1.0)          # 等 sudo 就绪：它启动时会 tcflush，过早写入的密码会被丢弃
+        _eol = chr(13)           # PTY 上密码行用 CR 结束
+        try:
+            ch.sendall((self._password + _eol).encode())
+            trace(f"run_sudo: 密码已写入 {len(self._password)} 字符")
+        except Exception as e:
+            trace(f"run_sudo: 写密码失败 {type(e).__name__}: {e}")
 
         lines: list[str] = []
         buf = b""
@@ -600,6 +734,14 @@ class FrameSession:
                         buf += data
                     break
                 else:
+                    # 3 秒仍无任何输出：sudo 可能没收到行结束符，补发一次回车
+                    if (time.time() - t0) > 3.0 and not getattr(self, "_nl_retry", False):
+                        self._nl_retry = True
+                        try:
+                            ch.sendall(bytes([13]))
+                            trace("run_sudo: 3s 无输出，补发回车重试")
+                        except Exception as e:
+                            trace(f"run_sudo: 补发回车失败 {e}")
                     time.sleep(0.05)
                     if int(time.time() - t_last) > 0 and int(time.time() - t_last) % 10 == 0:
                         if not getattr(self, "_hb", None) or time.time() - self._hb >= 10:
@@ -816,7 +958,15 @@ class Worker(QObject):
             self.progress.emit(15)
 
             hd_path = None
-            rc, url = s.run("pacman -Spdd linux-618-deckard-headers 2>/dev/null | head -1", timeout=30)
+            # 头包/源码版本跟着头显当前内核走（系统更新会换内核）
+            rc, kver = s.run("uname -r", timeout=20)
+            kver = (kver or "").strip().splitlines()[-1].strip() if kver else ""
+            kmm = ".".join(kver.split("-")[0].split(".")[:2]) or "6.18"
+            hdrpkg = f"linux-{kmm.replace('.', '')}-deckard-headers"
+            srctar = f"linux-{kmm}.tar.xz"
+            src_url = f"https://mirrors.tuna.tsinghua.edu.cn/kernel/v{kmm.split('.')[0]}.x/{srctar}"
+            self.log.emit(_tr(f"头显内核 {kver or '未知'} → 头包 {hdrpkg}"))
+            rc, url = s.run(f"pacman -Spdd {hdrpkg} 2>/dev/null | head -1", timeout=30)
             url = (url or "").strip().splitlines()[-1].strip() if url else ""
             if not url.startswith("http"):
                 raise RuntimeError("取不到内核头包下载地址")
@@ -838,7 +988,7 @@ class Worker(QObject):
             else:
                 self.log.emit(_tr(f"头包已缓存 ✓（{hd_name}）"))
 
-            src_path = os.path.join(DEP_DIR, "v6.18.tar.xz")
+            src_path = os.path.join(DEP_DIR, srctar)
             if not (os.path.exists(src_path) and os.path.getsize(src_path) > 100_000_000):
                 self.stage.emit(_tr("下载内核源码（本机）"))
                 self.progress.emit(28)
@@ -851,7 +1001,7 @@ class Worker(QObject):
                     if pct >= last["pct"] + 10:
                         last["pct"] = pct
                         self.log.emit(_tr(f"  源码 {pct}%（{got//1024//1024} MB）"))
-                download_file(SOURCE_URL, src_path, src_cb, timeout=120)
+                download_file(src_url, src_path, src_cb, timeout=120)
                 self.log.emit(_tr(f"源码下载完成 {os.path.getsize(src_path)//1024//1024} MB ✓"))
             else:
                 self.log.emit(_tr("源码已缓存 ✓"))
@@ -862,7 +1012,7 @@ class Worker(QObject):
             # 远端文件名固定为脚本期望的名字
             self._sftp_put_file(hd_path, "/home/steamos/frame_deps/headers.pkg.tar.zst",
                                 lambda d, t: self._upload_tick("头包", d, t))
-            self._sftp_put_file(src_path, "/home/steamos/frame_deps/v6.18.tar.xz",
+            self._sftp_put_file(src_path, f"/home/steamos/frame_deps/{srctar}",
                                 lambda d, t: self._upload_tick("源码", d, t))
             self.log.emit(_tr("依赖已传输完毕 ✓"))
 

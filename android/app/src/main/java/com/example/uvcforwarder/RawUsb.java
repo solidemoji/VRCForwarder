@@ -47,4 +47,7 @@ public final class RawUsb {
                                             int timeoutMs);
 
     public static native void nativeClose(long h);
+
+    /** @return 0 表示成功，负值表示 errno。 */
+    public static native int nativeResetDevice(int fd);
 }

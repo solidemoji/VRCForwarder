@@ -131,6 +131,7 @@ public class MainActivity extends AppCompatActivity {
                         deviceSpec.remove(name);
                     }
                     refreshDeviceList();
+                    refreshUi();
                 }
             } else if (UvcProto.ACTION_STATUS.equals(action)) {
                 String s = intent.getStringExtra(UvcProto.EXTRA_STATUS);
@@ -147,6 +148,13 @@ public class MainActivity extends AppCompatActivity {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
         usbManager = (UsbManager) getSystemService(Context.USB_SERVICE);
+
+        android.widget.CheckBox chkSleep = findViewById(R.id.chk_sleep_stop);
+        android.content.SharedPreferences ctl =
+                getSharedPreferences("uvc_ctl", MODE_PRIVATE);
+        chkSleep.setChecked(ctl.getBoolean("stop_on_sleep", true));
+        chkSleep.setOnCheckedChangeListener((b, v) -> ctl.edit()
+                .putBoolean("stop_on_sleep", v).apply());
 
         etIp = findViewById(R.id.et_ip);
         etPort = findViewById(R.id.et_port);
@@ -165,8 +173,8 @@ public class MainActivity extends AppCompatActivity {
         etPort.setText(String.valueOf(sp.getInt("port", UvcProto.NET_PORT_DEFAULT)));
 
         btnToggle.setOnClickListener(v -> {
-            if (serviceRunning) {
-                stopServiceSafe();
+            if (!activeDevices.isEmpty()) {
+                stopCamerasKeepService();
             } else {
                 if (!TextUtils.isEmpty(etIp.getText())) {
                     savePrefs();
@@ -195,13 +203,15 @@ public class MainActivity extends AppCompatActivity {
         }
         refreshUi();
         refreshDeviceList();
-        // 若服务已在后台运行，触发一次全量状态回放以同步设备列表按钮
+        // 休眠/后台期间可能已停止转发：先清掉“转发中”标记，再由服务回放真实状态
+        activeDevices.clear();
+        deviceSpec.clear();
+        refreshDeviceList();
+        // 若服务已在后台运行，只做一次状态回放同步按钮（★ 不能再发“全量开始”，那会自动打开相机）
         if (serviceRunning) {
             try {
                 startService(new Intent(this, UsbForwardService.class)
-                        .putExtra(UsbForwardService.EXTRA_IP, etIp.getText().toString().trim())
-                        .putExtra(UsbForwardService.EXTRA_PORT, parseIntSafe(
-                                etPort.getText().toString(), UvcProto.NET_PORT_DEFAULT)));
+                        .setAction(UsbForwardService.ACTION_STATUS_ONLY));
             } catch (Exception ignored) {}
         }
     }
@@ -215,7 +225,8 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
-        stopServiceSafe();
+        // 不在这里停服务：界面被销毁（息屏 / 切后台）时服务必须继续常驻，
+        // 否则控制通道一起消失，PC 端无法再远程开始，并会判定设备离线。
     }
 
     private void savePrefs() {
@@ -227,8 +238,11 @@ public class MainActivity extends AppCompatActivity {
 
     private void refreshUi() {
         serviceRunning = isServiceRunning();
-        btnToggle.setText(serviceRunning ? R.string.btn_stop : R.string.btn_start);
-        if (serviceRunning) {
+        // ★ 大按钮要跟着“有没有在转发”走：服务为了 PC 遥控会常驻，
+        //   不能再用“服务在跑”当判据，否则小按钮停完大按钮还显示“停止转发”。
+        boolean forwarding = !activeDevices.isEmpty();
+        btnToggle.setText(forwarding ? R.string.btn_stop : R.string.btn_start);
+        if (forwarding) {
             tvStatus.setText(R.string.status_running);
         }
     }
@@ -646,6 +660,14 @@ public class MainActivity extends AppCompatActivity {
         btnToggle.setText(R.string.btn_stop);
         serviceRunning = true;
         tvStatus.setText(R.string.status_starting);
+    }
+
+    /** 界面“停止转发”：只停相机，服务保持常驻，PC 端仍能远程开始 */
+    private void stopCamerasKeepService() {
+        try {
+            startService(new Intent(this, UsbForwardService.class)
+                    .setAction(UsbForwardService.ACTION_STOP_ALL));
+        } catch (Exception ignored) {}
     }
 
     private void stopServiceSafe() {
@@ -1178,6 +1200,11 @@ public class MainActivity extends AppCompatActivity {
                     // ★ 接收端 5000 被占用时会顺延，这里自动跟随其真实端口（用户无需设置）
                     etPort.setText(String.valueOf(fPort));
                     Log.i(TAG, "自动搜索：接收端实际视频端口 = " + fPort);
+                } else {
+                    // 应答不带端口 = 接收端用的就是默认 5000，必须写回，
+                    // 否则会残留上一次的值（表现为 PC 显示 5000、App 仍是 5002）
+                    etPort.setText(String.valueOf(UvcProto.NET_PORT_DEFAULT));
+                    Log.i(TAG, "自动搜索：应答未带端口，使用默认 " + UvcProto.NET_PORT_DEFAULT);
                 }
                 tvStatus.setText(getString(R.string.msg_pc_found, f));
             });
