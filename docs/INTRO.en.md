@@ -4,7 +4,8 @@ Wirelessly forward USB camera feeds from a **VR standalone headset / Android pho
 to a **PC** over your local network — for VRChat face tracking and eye tracking software.
 
 **Repository: <https://github.com/solidemoji/VRCForwarder>** ｜
-**Download: <https://github.com/solidemoji/VRCForwarder/releases>**
+**Download: <https://github.com/solidemoji/VRCForwarder/releases>** ｜
+**Discord: <https://discord.gg/gZE22b6dG>** — questions and feedback welcome
 
 ---
 
@@ -20,19 +21,8 @@ An **open-source, two-part** toolkit:
 **Typical use case**: an eye-tracking or face-tracking camera inside a standalone VR headset
 (XIAO ESP32-S3 module, driver-free UVC camera, etc.) can only be used by the headset itself
 and cannot be connected to a PC. This project **bridges the video wirelessly** to the PC so
-desktop software such as **Baballonia, OpenIris, or VRCFaceTracking** can consume the stream.
+desktop software such as **Baballonia, ETVR, or PPFT-NEXT** can consume the stream.
 
-```
-┌────────── VR headset / Android phone (VRCForwarder) ──────┐
-│  UVC cameras ×N ──USB──> USB Host capture ──WiFi(UDP)──┐  │
-└────────────────────────────────────────────────────────┼──┘
-                                                         ↓ UDP 5000
-┌──────────────────── PC (VRCReceiver) ──────────────────┴──┐
-│  Multi-camera panel + one-click copy of each stream URL    │
-│  ├─ MJPEG over HTTP bridge (:8080) → Baballonia / OpenCV   │
-│  └─ Optional: output to an OBS virtual camera              │
-└────────────────────────────────────────────────────────────┘
-```
 
 ---
 
@@ -70,8 +60,8 @@ unverified — please download it, try it, and report back.**
 | **Pico 4 Ultra** | PICO OS 5 / Android 14 | ✅ Verified working |
 | **Quest 3 / 3S** | Horizon OS / Android 14 | ✅ Verified working (validated on Quest 3S) |
 | **Pico 4** | **Android 10 / PICO OS 5.13.7** | ✅ **Verified working** (standard OV9281: MJPEG 640×480@120, 100–121 fps; the GC0308 driver-free module and our own XIAO **also work** — see below) |
-| **Pico 4 Pro** | PICO OS 4 / Android 10 | ❓ Untested |
-| **Quest 2** | Horizon OS | ❓ Untested |
+| **Pico 4 Pro** | PICO OS 4 / Android 10 | ✅ Verified by users |
+| **Quest 2** | Horizon OS | ✅ Verified by users |
 | Other Android phones / tablets | Android 9 or newer | ❓ Untested |
 
 **About Pico 4 (Android 10)**: we bought a Pico 4 (`A8110 / Phoenix`, **Android 10 / SDK 29,
@@ -112,9 +102,6 @@ PICO OS 5.13.7**) specifically to test this:
 Android 10 also adds a gate for UVC-class devices (AOSP `UsbUserSettingsManager`): with
 `targetSdk >= 28` the app must already hold the `CAMERA` runtime permission. This app lowers
 `targetSdk` to **27** *and* requests that permission, so it passes either way in practice.
-
-**About Pico 4 Pro**: **untested**. It is the same Android 10 generation and should behave like the
-Pico 4, but we **do not extrapolate from untested hardware**.
 
 > The app's `minSdk` is **28 (Android 9.0)** — systems below that cannot install it.
 

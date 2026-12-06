@@ -4,7 +4,8 @@
 供 VRChat 面捕 / 眼追软件使用。
 
 **项目地址：<https://github.com/solidemoji/VRCForwarder>** ｜
-**下载：<https://github.com/solidemoji/VRCForwarder/releases>**
+**下载：<https://github.com/solidemoji/VRCForwarder/releases>** ｜
+**Discord：<https://discord.gg/gZE22b6dG>** — 欢迎进群反馈与交流
 
 ---
 
@@ -19,19 +20,8 @@
 
 **典型用途**：VR 一体机内的眼追 / 面捕摄像头（XIAO ESP32-S3 模组、免驱 UVC 摄像头等）
 本身只能被头显使用、无法直连 PC。本工具把画面**无线桥接**到 PC，
-让 **Baballonia、OpenIris、VRCFaceTracking** 等桌面软件直接吃流。
+让 **Baballonia、ETVR、PPFT-NEXT** 等桌面软件直接吃流。
 
-```
-┌────────── VR 一体机 / 安卓手机（VRCForwarder）──────────┐
-│  UVC 摄像头 ×N ──USB──> USB Host 读取 ──WiFi(UDP)──┐   │
-└──────────────────────────────────────────────────────┼──┘
-                                                       ↓ UDP 5000
-┌──────────────────── PC（VRCReceiver）────────────────┴──┐
-│  多路画面面板 + 每路可一键复制拉流地址                     │
-│  ├─ MJPEG over HTTP 桥（:8080）→ Baballonia / OpenCV 系  │
-│  └─ 可选：输出到 OBS 虚拟摄像头                           │
-└──────────────────────────────────────────────────────────┘
-```
 
 ---
 
@@ -64,8 +54,8 @@
 | **Pico 4 Ultra** | PICO OS 5 / Android 14 | ✅ 已实测通过 |
 | **Quest 3 / 3S** | Horizon OS / Android 14 | ✅ 已实测通过（本机验证机型为 Quest 3S） |
 | **Pico 4** | **Android 10 / PICO OS 5.13.7** | ✅ **已实测通过**（标准免驱 OV9281：MJPEG 640×480@120，100–121 fps；免驱模组 GC0308 与自家 XIAO **也可用** —— 见下） |
-| **Pico 4 Pro** | PICO OS 4 / Android 10 | ❓ 未测试 |
-| **Quest 2** | Horizon OS | ❓ 未测试 |
+| **Pico 4 Pro** | PICO OS 4 / Android 10 | ✅ 用户测试通过 |
+| **Quest 2** | Horizon OS | ✅ 用户测试通过 |
 | 其它安卓手机 / 平板 | Android 9 及以上 | ❓ 未测试 |
 
 **关于 Pico 4（Android 10）**：我们专门购入一台 Pico 4（`A8110 / Phoenix`，**Android 10 / SDK 29，PICO OS 5.13.7**）实测：
@@ -92,8 +82,6 @@
 
 Android 10 对 UVC 类设备另有一道门禁（AOSP `UsbUserSettingsManager`）：`targetSdk >= 28` 需先取得
 `CAMERA` 运行时权限。本 App 已把 `targetSdk` 压到 **27** 并同时申请该权限，实测无阻碍。
-
-**关于 Pico 4 Pro**：**未测试**。同为 Android 10 世代，理论应与 Pico 4 表现一致，但我们**不在未实测的情况下作推断**。
 
 > 本 App 的 `minSdk` 为 **28（Android 9.0）**，低于此版本的系统无法安装。
 
