@@ -1,5 +1,7 @@
 # VRCForwarder · VR 外接摄像头转发
 
+**中文 ｜ [English](README.en.md)**
+
 > **Discord 交流与反馈：<https://discord.gg/gZE22b6dG>** — 欢迎直接进群反馈问题、交流用法。
 
 把插在VR一体机或安卓手机上的 USB UVC 摄像头（眼追、面捕模组等）画面，通过局域网无线转发到PC，供Baballonia、ETVR、PPFT-NEXT等VRChat面捕/眼追软件直接拉流使用。
